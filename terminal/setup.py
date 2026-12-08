@@ -11607,8 +11607,7 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         args += ["--draft-model", str(draft)]
     elif not draft_choice and (d.get("draft") == "own" or fam.get("draft")):
         args.append("--no-draft")
-    if conv:
-        args += ["--conversation-cache-mib", str(conv)]
+    args += ["--conversation-cache-mib", "0"]
     if a.vram_reserve_mib is not None:
         args += ["--vram-reserve-mib", str(a.vram_reserve_mib)]
         ok(f"VRAM kept free for other programs: {a.vram_reserve_mib} MiB (--vram-reserve-mib; the expert cache takes "
@@ -13249,8 +13248,7 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
         args += ["--draft-model", str(mtp_sidecar)]
     elif not draft_choice:
         args.append("--no-draft")
-    if conv:
-        args += ["--conversation-cache-mib", str(conv)]
+    args += ["--conversation-cache-mib", "0"]
     try:
         bkv_args = poly_basinkv_args(family, a, gpu=gpu)
     except ValueError as e:

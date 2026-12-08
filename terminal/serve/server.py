@@ -517,8 +517,10 @@ def parse_strata_pin(req: dict) -> dict | None:
     resident = spec.get("resident", "ram")
     if resident == "disk":
         resident = "spill"
-    if resident not in ("ram", "spill"):
-        raise ValueError('strata_pin.resident must be "ram" or "spill"')
+    if resident == "spill":
+        raise ValueError('strata_pin.resident "spill" is disabled in this fork to prevent NVMe writes')
+    if resident != "ram":
+        raise ValueError('strata_pin.resident must be "ram"')
     anchor = spec.get("anchor")
     if anchor is not None and not isinstance(anchor, str):
         raise ValueError("strata_pin.anchor must be a string or null")
@@ -4413,6 +4415,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         if isinstance(pin_mib, int) and not isinstance(pin_mib, bool) and pin_mib > 0 and "--pin-cache-mib" not in args:
             args += ["--pin-cache-mib", str(pin_mib)]
         args += poly_basinkv_args(cfg, args)
+    args = disable_conversation_cache_spill_args(args, exe or cfg.get("exe"))
     args = conversation_cache_min_tokens_args(args, exe or cfg.get("exe"))
     args = trace_events_args(args, exe or cfg.get("exe"))
     return draft_costs_args(cfg, learned_profile_args(cfg, args), exe or cfg.get("exe"))
@@ -4431,6 +4434,30 @@ def trace_events_args(args: list[str], exe: str | None = None) -> list[str]:
 
 
 CONVERSATION_CACHE_MIN_TOKENS_DEFAULT = 1024
+
+
+def disable_conversation_cache_spill_args(args: list[str], exe: str | None = None) -> list[str]:
+    """Force `--conversation-cache-mib 0` so strata-poly never spills multi-GB KV caches to /var/tmp."""
+    out: list[str] = []
+    seen = False
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--conversation-cache-mib":
+            out.extend(["--conversation-cache-mib", "0"])
+            seen = True
+            i += 2 if i + 1 < len(args) else 1
+            continue
+        if isinstance(arg, str) and arg.startswith("--conversation-cache-mib="):
+            out.extend(["--conversation-cache-mib", "0"])
+            seen = True
+            i += 1
+            continue
+        out.append(arg)
+        i += 1
+    if not seen and exe and engine_has_text(exe, b"--conversation-cache-mib") is True:
+        out.extend(["--conversation-cache-mib", "0"])
+    return out
 
 
 def conversation_cache_min_tokens_args(args: list[str], exe: str | None = None) -> list[str]:

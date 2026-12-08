@@ -8,7 +8,12 @@ import unittest
 from pathlib import Path
 
 from serve.frontend import OutputParser, parse_gemma_tool_call
-from serve.server import MockEngine, serve
+from serve.server import (
+    MockEngine,
+    disable_conversation_cache_spill_args,
+    parse_strata_pin,
+    serve,
+)
 from serve.test_family_parsers import TOOL, reply, service
 
 Q = '<|"|>'
@@ -212,6 +217,30 @@ class Gemma4ParserTests(unittest.TestCase):
                     args = "".join(d.get("function", {}).get("arguments") or "" for d in deltas)
                     self.assertEqual(json.loads(args), {"city": "Paris"})
                     self.assertIn("tool_calls", [ch.get("finish_reason") for c in chunks for ch in c.get("choices", [])])
+
+
+class ConversationCacheSpillGuardTests(unittest.TestCase):
+    def test_disable_conversation_cache_spill_args_rewrites_all_forms(self):
+        self.assertEqual(
+            disable_conversation_cache_spill_args(["--model", "m.gguf", "--conversation-cache-mib", "auto"]),
+            ["--model", "m.gguf", "--conversation-cache-mib", "0"],
+        )
+        self.assertEqual(
+            disable_conversation_cache_spill_args(["--conversation-cache-mib", "4096", "--max-context", "8192"]),
+            ["--conversation-cache-mib", "0", "--max-context", "8192"],
+        )
+        self.assertEqual(
+            disable_conversation_cache_spill_args(["--model", "m.gguf", "--conversation-cache-mib=auto"]),
+            ["--model", "m.gguf", "--conversation-cache-mib", "0"],
+        )
+
+    def test_parse_strata_pin_rejects_spill_and_allows_ram(self):
+        ok = parse_strata_pin({"strata_pin": {"name": "sys", "resident": "ram"}})
+        self.assertEqual(ok["resident"], "ram")
+        for val in ("spill", "disk"):
+            with self.subTest(resident=val):
+                with self.assertRaisesRegex(ValueError, "disabled in this fork"):
+                    parse_strata_pin({"strata_pin": {"name": "sys", "resident": val}})
 
 
 if __name__ == "__main__":
