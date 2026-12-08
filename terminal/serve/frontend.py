@@ -2029,13 +2029,50 @@ def gemma_call_end(text: str) -> int:
     """Where a Gemma tool call's body ends: the first `<tool_call|>` that is not inside a string.  -1: not yet."""
     pos = 0
     while True:
-        quote, end = text.find(GEMMA_QUOTE, pos), text.find(GEMMA_CALL_END, pos)
-        if end >= 0 and (quote < 0 or end < quote):
-            return end
-        close = text.find(GEMMA_QUOTE, quote + len(GEMMA_QUOTE)) if quote >= 0 else -1
-        if close < 0:
+        quote, dquote, end = text.find(GEMMA_QUOTE, pos), text.find('"', pos), text.find(GEMMA_CALL_END, pos)
+        if end < 0:
             return -1
-        pos = close + len(GEMMA_QUOTE)
+        # Only a quote that opens before `end` can wrap it.
+        q_before = quote >= 0 and quote < end
+        dq_before = dquote >= 0 and dquote < end
+        if not q_before and not dq_before:
+            return end
+        if q_before and (not dq_before or quote < dquote):
+            close = text.find(GEMMA_QUOTE, quote + len(GEMMA_QUOTE))
+            if close < 0:
+                return -1
+            pos = close + len(GEMMA_QUOTE)
+        else:
+            j = dquote + 1
+            while j < len(text):
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == '"':
+                    break
+                j += 1
+            if j >= len(text):
+                return end
+            pos = j + 1
+
+
+def _gemma_json_string(s: str, i: int) -> tuple[str, int]:
+    """Parse a JSON double-quoted string starting at `s[i] == '"'`."""
+    try:
+        val, end = json.JSONDecoder().raw_decode(s, i)
+        if isinstance(val, str):
+            return val, end
+    except ValueError:
+        pass
+    j = i + 1
+    while j < len(s):
+        if s[j] == "\\":
+            j += 2
+            continue
+        if s[j] == '"':
+            return s[i + 1:j], j + 1
+        j += 1
+    return s[i + 1:], len(s)
 
 
 def _gemma_value(s: str, i: int):
@@ -2047,6 +2084,8 @@ def _gemma_value(s: str, i: int):
         i += len(GEMMA_QUOTE)
         end = s.find(GEMMA_QUOTE, i)
         return (s[i:], len(s)) if end < 0 else (s[i:end], end + len(GEMMA_QUOTE))
+    if s.startswith('"', i):
+        return _gemma_json_string(s, i)
     if s.startswith(("{", "["), i):
         mapping, close = s[i] == "{", "}" if s[i] == "{" else "]"
         out, i = ({} if mapping else []), i + 1
@@ -2060,10 +2099,19 @@ def _gemma_value(s: str, i: int):
                 # the mapping's.  Read as a value it was an empty word that used no text, and this loop never ended.
                 return out, i
             if mapping:
-                colon = s.find(":", i)
+                if s.startswith('"', i):
+                    key, k_end = _gemma_json_string(s, i)
+                    colon = s.find(":", k_end)
+                elif s.startswith(GEMMA_QUOTE, i):
+                    end_q = s.find(GEMMA_QUOTE, i + len(GEMMA_QUOTE))
+                    colon = s.find(":", end_q + len(GEMMA_QUOTE) if end_q >= 0 else i)
+                    key = s[i:colon].strip().removeprefix(GEMMA_QUOTE).removesuffix(GEMMA_QUOTE) if colon >= 0 else ""
+                else:
+                    colon = s.find(":", i)
+                    key = s[i:colon].strip().removeprefix(GEMMA_QUOTE).removesuffix(GEMMA_QUOTE).removeprefix('"').removesuffix('"') if colon >= 0 else ""
                 if colon < 0:
                     return out, len(s)
-                key, i = s[i:colon].strip().removeprefix(GEMMA_QUOTE).removesuffix(GEMMA_QUOTE), colon + 1
+                i = colon + 1
                 out[key], i = _gemma_value(s, i)
             else:
                 value, i = _gemma_value(s, i)
@@ -3184,6 +3232,14 @@ class OutputParser:
                         out += self._release(False)
                     continue
                 i = self.buf.find(self.think_end)
+                gtool = self.buf.find(GEMMA_CALL) if self.call_format == "gemma" else -1
+                if gtool >= 0 and (i < 0 or gtool < i):
+                    if gtool:
+                        out.append(Event("reasoning", self._track(self.buf[:gtool])))
+                    self.buf = self.buf[gtool + len(GEMMA_CALL):]
+                    self.state, self.after_think = "call", True
+                    self._reset_track()
+                    continue
                 tool = self.buf.find(CALL_START) if self.schemas and not self.whole else -1
                 bare = self._bare_in_reasoning() if self.recover and self.schemas else None
                 if bare is not None and (i < 0 or bare[0] < i) and (tool < 0 or bare[0] < tool):
@@ -3206,9 +3262,12 @@ class OutputParser:
                         self.buf = self.buf[tool + len(CALL_START):]
                     continue
                 if i < 0:
-                    keep = self._hold(self.buf, ((self.think_end, CALL_START, FUNC_START) if self.recover
-                                                 else (self.think_end, CALL_START))
-                                      if self.schemas and not self.whole else (self.think_end,))
+                    hold_tags = (((self.think_end, CALL_START, FUNC_START) if self.recover
+                                  else (self.think_end, CALL_START))
+                                 if self.schemas and not self.whole else (self.think_end,))
+                    if self.call_format == "gemma":
+                        hold_tags = hold_tags + (GEMMA_CALL,)
+                    keep = self._hold(self.buf, hold_tags)
                     if len(self.buf) > keep:
                         out.append(Event("reasoning", self._track(self.buf[:len(self.buf) - keep])))
                         self.buf = self.buf[len(self.buf) - keep:]
@@ -3251,12 +3310,50 @@ class OutputParser:
                     if self.think_open.startswith(self.buf):
                         return out
                     self.opening = False
+                if self.call_format == "gemma":
+                    cut = self.buf.find(self.call_start)
+                    t = self.buf.find(GEMMA_THOUGHT_PREFIX)
+                    if t >= 0 and (cut < 0 or t < cut):
+                        prefix = self.buf[:t]
+                        for tag in self.noise:
+                            prefix = prefix.replace(tag, "")
+                        if self.lead:
+                            prefix = prefix.lstrip("\n")
+                        if prefix:
+                            out.append(Event("content", self._track(prefix)))
+                            self.lead = False
+                        rest = self.buf[t + len(GEMMA_THOUGHT_PREFIX):]
+                        if not rest:
+                            self.buf = self.buf[t:]
+                            return out
+                        if rest.startswith("<"):
+                            if rest.startswith(self.think_end):
+                                self.buf, self.opening, self.lead = rest[len(self.think_end):], False, True
+                                continue
+                            if self.think_end.startswith(rest):
+                                self.buf = self.buf[t:]
+                                return out
+                            # malformed thought opener followed straight by another control token (e.g. <|channel>thought<tool_call|>)
+                            self.buf, self.opening, self.lead = rest, False, True
+                            continue
+                        if rest.startswith("\n"):
+                            rest = rest[1:]
+                        self.buf, self.state, self.opening, self.lead = rest, "reasoning", False, False
+                        continue
                 if self.noise:
                     cut = self.buf.find(self.call_start)
                     head = self.buf[:cut] if cut >= 0 else self.buf
+                    # Keep a trailing `<|channel>` (or `<|channel>` + prefix of `thought`) intact so a mid-turn
+                    # `<|channel>thought` split across streaming chunks is held back rather than stripped.
+                    kept_tail = ""
+                    if self.call_format == "gemma" and cut < 0:
+                        ch_at = head.rfind("<|channel>")
+                        if ch_at >= 0 and "thought".startswith(head[ch_at + len("<|channel>"):]):
+                            kept_tail = head[ch_at:]
+                            head = head[:ch_at]
                     for tag in self.noise:
                         head = head.replace(tag, "")
-                    self.buf = head + self.buf[cut:] if cut >= 0 else head
+                    self.buf = head + kept_tail + (self.buf[cut:] if cut >= 0 else "")
                 if self.lead:                                   # newlines right after </think> or a call
                     stripped = self.buf.lstrip("\n")
                     if not stripped:
@@ -3318,6 +3415,8 @@ class OutputParser:
                     # Hold a partial tag AND the newlines before it: if a tool call follows, they are dropped,
                     # so emitting them early would make streamed and whole outputs differ.
                     tags = (self.call_start, THINK_END) if self.after_think and self.quotes_end else (self.call_start,)
+                    if self.call_format == "gemma":
+                        tags += (GEMMA_THOUGHT_PREFIX, self.think_open)
                     if self.recover and self.schemas:
                         tags += (FUNCTION_CALLS_START, "<invoke ")
                     j = len(self.buf) - self._hold(self.buf, tags + self.noise)
@@ -3477,6 +3576,7 @@ class OutputParser:
                 if self.stream_tools and self.scall is None:
                     name = name_of(self.buf)
                     if name is not None:
+                        name = self.aliases.get(name, name)
                         self.scall = ToolCall(name=name, arguments={})
                         out.append(Event("tool_start", call=self.scall))
                 i = end_of(self.buf)
@@ -3484,8 +3584,13 @@ class OutputParser:
                     return out
                 body = self.buf[:i]
                 self.buf = self.buf[i + len(self.call_stop):]
-                calls = parse(body, self.schemas.get(name_of(body + self.call_stop)))
+                raw_name = name_of(body + self.call_stop)
+                resolved_name = self.aliases.get(raw_name, raw_name) if raw_name else raw_name
+                calls = parse(body, self.schemas.get(resolved_name))
                 calls = calls if isinstance(calls, list) else [calls]     # LFM2's block holds a list of calls
+                for c in calls:
+                    if c.name:
+                        c.name = self.aliases.get(c.name, c.name)
                 if not calls:                                             # nothing a call can be made of
                     out.append(Event("content", self._track(self.call_start + body + self.call_stop)))
                 elif self.scall is not None:
@@ -3610,6 +3715,22 @@ class OutputParser:
             if rest and not CALL_END.startswith(rest):
                 out.append(Event("content", self._track(rest)))
             return out
+        if self.state == "call" and self.call_format == "gemma" and reason in (None, "stop"):
+            raw_name = gemma_call_name(self.buf)
+            if self.buf.rstrip().endswith("}") and raw_name:
+                resolved_name = self.aliases.get(raw_name, raw_name)
+                call = parse_gemma_tool_call(self.buf, self.schemas.get(resolved_name))
+                if call.name:
+                    call.name = self.aliases.get(call.name, call.name)
+                if self.scall is not None:
+                    call.id = self.scall.id
+                    out.append(Event("tool_args", json.dumps(call.arguments, ensure_ascii=False),
+                                     call=self.scall))
+                out.append(Event("tool_call", call=call))
+                self.buf = ""
+                self._reset_scan()
+                self.state, self.lead = "content", True
+                return out
         if self.state == "call" and self.stream_tools and self.scall is not None:
             out += self._scan()                 # the output ended inside a call that was already announced
             if self.ss == "function_done" and not self.buf[self.sp:].strip() and reason in (None, "stop"):
@@ -3632,8 +3753,7 @@ class OutputParser:
         if self.state == "reasoning" and self.buf == self.think_end:   # the output ends on a held end: its end
             self.buf, self.state = "", "content"
         if self.state == "content" and self.call_format == "gemma":
-            if self.opening and self.buf == GEMMA_THOUGHT_PREFIX:
-                self.buf = ""
+            self.buf = self.buf.replace(GEMMA_THOUGHT_PREFIX, "")
             for tag in self.noise:
                 self.buf = self.buf.replace(tag, "")
         if self.buf:
